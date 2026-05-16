@@ -49,15 +49,360 @@ rsx::frame_capture_data frame_capture;
 
 extern CellGcmOffsetTable offsetTable;
 extern thread_local std::string(*g_tls_log_prefix)();
+extern atomic_t<u32> g_lv2_preempts_taken;
 
+LOG_CHANNEL(perf_log, "PERF");
+
+template <>
+bool serialize<rsx::rsx_state>(utils::serial& ar, rsx::rsx_state& o)
+{
+	ar(o.transform_program);
+
+	// Work around for old RSX captures.
+	// RSX capture and savestates both call this method.
+	// We do not want to grab transform constants if it is not savestate capture.
+	const bool is_savestate_capture = thread_ctrl::get_current() && thread_ctrl::get_name().find("Emu State Capture Thread") != umax;
+	if (GET_SERIALIZATION_VERSION(global_version) || is_savestate_capture)
+	{
+		ar(o.transform_constants);
+	}
+
+	return ar(o.registers);
+}
+
+template <>
+bool serialize<rsx::frame_capture_data>(utils::serial& ar, rsx::frame_capture_data& o)
+{
+	ar(o.magic, o.version, o.LE_format);
+
+	if (o.magic != rsx::c_fc_magic || o.version != rsx::c_fc_version || o.LE_format != u32{std::endian::little == std::endian::native})
+	{
+		return false;
+	}
+
+	return ar(o.tile_map, o.memory_map, o.memory_data_map, o.display_buffers_map, o.replay_commands, o.reg_state);
+}
+
+template <>
+bool serialize<rsx::frame_capture_data::memory_block_data>(utils::serial& ar, rsx::frame_capture_data::memory_block_data& o)
+{
+	return ar(o.data);
+}
+
+template <>
+bool serialize<rsx::frame_capture_data::replay_command>(utils::serial& ar, rsx::frame_capture_data::replay_command& o)
+{
+	return ar(o.rsx_command, o.memory_state, o.tile_state, o.display_buffer_state);
+}
+
+template <>
+bool serialize<rsx::rsx_iomap_table>(utils::serial& ar, rsx::rsx_iomap_table& o)
+{
+	// We do not need more than that
+	ar(std::span(o.ea.data(), 512));
+
+	if (!ar.is_writing())
+	{
+		// Populate o.io
+		for (const atomic_t<u32>& ea_addr : o.ea)
+		{
+			const u32& addr = ea_addr.raw();
+
+			if (addr != umax)
+			{
+				o.io[addr >> 20].raw() = static_cast<u32>(&ea_addr - o.ea.data()) << 20;
+			}
+		}
+	}
+
+	return true;
+}
 namespace rsx
 {
-	std::function<bool(u32 addr, bool is_writing)> g_access_violation_handler;
-
-	rsx_iomap_table::rsx_iomap_table() noexcept
-		: ea(fill_array(-1))
-		, io(fill_array(-1))
+	u32 get_address(u32 offset, u32 location, u32 size_to_check, std::source_location src_loc)
 	{
+		ensure(cpu_thread::get_current()->id_type() == 0x55);
+		const auto render = get_current_renderer();
+		std::string_view msg;
+
+		switch (location)
+		{
+		case CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER:
+		case CELL_GCM_LOCATION_LOCAL:
+		{
+			if (offset < render->local_mem_size && render->local_mem_size - offset >= size_to_check)
+			{
+				return rsx::constants::local_mem_base + offset;
+			}
+
+			msg = "Local RSX offset out of range!"sv;
+			break;
+		}
+
+		case CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER:
+		case CELL_GCM_LOCATION_MAIN:
+		{
+			if (const u32 ea = render->lv2_context->iomap_table.get_addr(offset); ea != umax)
+			{
+				if (size_to_check <= 1 || (offset < render->lv2_context->main_mem_size && render->lv2_context->main_mem_size - offset >= size_to_check))
+				{
+					bool ok = true;
+
+					for (u32 offs_index = 0x100000; offs_index < size_to_check + (offset & 0xfffff); offs_index += 0x100000)
+					{
+						// This check does not check continuity but rather that it's mapped at all
+						if (render->lv2_context->iomap_table.get_addr(offset + offs_index) == umax)
+						{
+							ok = false;
+						}
+					}
+
+					if (ok)
+					{
+						if (!size_to_check || vm::check_addr(ea, 0, size_to_check))
+						{
+							return ea;
+						}
+					}
+				}
+			}
+
+			msg = "RSXIO memory not mapped!"sv;
+			break;
+		}
+
+		case CELL_GCM_CONTEXT_DMA_REPORT_LOCATION_LOCAL:
+		{
+			if (offset < sizeof(RsxReports::report) /*&& (offset % 0x10) == 0*/)
+			{
+				return render->lv2_context->label_addr + ::offset32(&RsxReports::report) + offset;
+			}
+
+			msg = "Local RSX REPORT offset out of range!"sv;
+			break;
+		}
+
+		case CELL_GCM_CONTEXT_DMA_REPORT_LOCATION_MAIN:
+		{
+			if (const u32 ea = offset < 0x1000000 ? render->lv2_context->iomap_table.get_addr(0x0e000000 + offset) : -1; ea != umax)
+			{
+				if (!size_to_check || vm::check_addr(ea, 0, size_to_check))
+				{
+					return ea;
+				}
+			}
+
+			msg = "RSXIO REPORT memory not mapped!"sv;
+			break;
+		}
+
+		// They are handled elsewhere for targeted methods, so it's unexpected for them to be passed here
+		case CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFY0:
+		case CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFY1:
+		case CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFY2:
+		case CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFY3:
+		case CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFY4:
+		case CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFY5:
+		case CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFY6:
+		case CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFY7:
+			msg = "CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_NOTIFYx"sv; break;
+
+		case CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_0:
+		case CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_1:
+		case CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_2:
+		case CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_3:
+		case CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_4:
+		case CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_5:
+		case CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_6:
+		case CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_7:
+			msg = "CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_x"sv; break;
+
+		case CELL_GCM_CONTEXT_DMA_SEMAPHORE_RW:
+		case CELL_GCM_CONTEXT_DMA_SEMAPHORE_R:
+		{
+			if (offset < sizeof(RsxReports::semaphore) /*&& (offset % 0x10) == 0*/)
+			{
+				return render->lv2_context->label_addr + offset;
+			}
+
+			msg = "DMA SEMAPHORE offset out of range!"sv;
+			break;
+		}
+
+		case CELL_GCM_CONTEXT_DMA_DEVICE_RW:
+		case CELL_GCM_CONTEXT_DMA_DEVICE_R:
+		{
+			if (offset < 0x100000 /*&& (offset % 0x10) == 0*/)
+			{
+				return render->lv2_context->device_addr + offset;
+			}
+
+			// TODO: What happens here? It could wrap around or access other segments of rsx internal memory etc
+			// Or can simply throw access violation error
+			msg = "DMA DEVICE offset out of range!"sv;
+			break;
+		}
+
+		default:
+		{
+			msg = "Invalid location!"sv;
+			break;
+		}
+		}
+
+		if (size_to_check)
+		{
+			// Allow failure if specified size
+			// This is to allow accurate recovery for failures
+			rsx_log.warning("rsx::get_address(offset=0x%x, location=0x%x, size=0x%x): %s%s", offset, location, size_to_check, msg, src_loc);
+			return 0;
+		}
+
+		fmt::throw_exception("rsx::get_address(offset=0x%x, location=0x%x): %s%s", offset, location, msg, src_loc);
+	}
+
+	extern void set_rsx_yield_flag() noexcept
+	{
+		if (auto rsx = get_current_renderer())
+		{
+			if (g_cfg.core.allow_rsx_cpu_preempt)
+			{
+				rsx->state += cpu_flag::yield;
+			}
+		}
+	}
+
+	extern void set_native_ui_flip()
+	{
+		if (auto rsxthr = rsx::get_current_renderer())
+		{
+			rsxthr->async_flip_requested |= rsx::thread::flip_request::native_ui;
+		}
+	}
+
+	static bool evaluate_programmable_blending_state(rsx::context* ctx, u32& fragment_ctrl)
+	{
+		const bool is_blend_config_dirty = RSX(ctx)->m_graphics_state.test(rsx::blend_config_dirty);
+		RSX(ctx)->m_graphics_state.clear(rsx::blend_config_dirty);
+
+		const auto blend_enable_mask = REGS(ctx)->blend_enabled_mask() & REGS(ctx)->surface_color_target_mask();
+		const bool programmable_blend_active = !!(fragment_ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING);
+		const bool is_blending_active = !!blend_enable_mask && !REGS(ctx)->logic_op_enabled();
+
+		if (!is_blending_active && !programmable_blend_active)
+		{
+			return false;
+		}
+
+		if (!is_blending_active)
+		{
+			fragment_ctrl &= ~RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING;
+			return true;
+		}
+
+		if (g_cfg.video.disable_hardware_blending)
+		{
+			fragment_ctrl |= RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING;
+			return !programmable_blend_active;
+		}
+
+		// We actually need to handle this, we're still blending
+		const auto is_signed_equation = [](rsx::blend_equation equation)
+		{
+			switch (equation)
+			{
+			case rsx::blend_equation::add_signed:
+			case rsx::blend_equation::reverse_add_signed:
+			case rsx::blend_equation::reverse_subtract_signed:
+				return true;
+			default:
+				return false;
+			}
+		};
+
+		const auto factor_references_alpha = [](rsx::blend_factor factor)
+		{
+			switch (factor)
+			{
+			case rsx::blend_factor::src_alpha:
+			case rsx::blend_factor::one_minus_src_alpha:
+			case rsx::blend_factor::dst_alpha:
+			case rsx::blend_factor::one_minus_dst_alpha:
+			case rsx::blend_factor::src_alpha_saturate:
+				return true;
+			default:
+				return false;
+			}
+		};
+
+		const auto shader_writes_alpha = [&]()
+		{
+			for (u32 i = 0, mask = blend_enable_mask; !!mask; mask >>= 1, i++)
+			{
+				if (REGS(ctx)->color_mask_a(i))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+
+		bool need_programmable_blending = false;
+		const auto surface_format = REGS(ctx)->surface_color();
+
+		switch (surface_format)
+		{
+		case surface_color_format::x1r5g5b5_z1r5g5b5:
+		case surface_color_format::x1r5g5b5_o1r5g5b5:
+		case surface_color_format::x8r8g8b8_z8r8g8b8:
+		case surface_color_format::x8r8g8b8_o8r8g8b8:
+		case surface_color_format::x8b8g8r8_z8b8g8r8:
+		case surface_color_format::x8b8g8r8_o8b8g8r8:
+			// Force PB if alpha is read in the RGB factors or A is written without passthrough.
+			if (factor_references_alpha(REGS(ctx)->blend_func_sfactor_rgb()) ||
+				factor_references_alpha(REGS(ctx)->blend_func_dfactor_rgb()))
+			{
+				need_programmable_blending = true;
+			}
+			else
+			{
+				need_programmable_blending = shader_writes_alpha() && (
+					REGS(ctx)->blend_equation_a() == rsx::blend_equation::reverse_subtract ||
+					REGS(ctx)->blend_equation_a() == rsx::blend_equation::min ||
+					REGS(ctx)->blend_equation_a() == rsx::blend_equation::max ||
+					REGS(ctx)->blend_func_sfactor_a() != rsx::blend_factor::one ||
+					REGS(ctx)->blend_func_dfactor_a() != rsx::blend_factor::zero);
+			}
+			break;
+		case surface_color_format::b8:
+		case surface_color_format::g8b8:
+			// These 2 don't accept custom factors anyway
+			[[ fallthrough ]];
+		default:
+			need_programmable_blending = need_programmable_blending ||
+				is_signed_equation(REGS(ctx)->blend_equation_rgb()) ||
+				is_signed_equation(REGS(ctx)->blend_equation_a());
+			break;
+		}
+
+		if (need_programmable_blending && is_blend_config_dirty)
+		{
+			RSX(ctx)->m_graphics_state.set(rsx::fragment_state_dirty);
+		}
+
+		if (need_programmable_blending == programmable_blend_active)
+		{
+			return false;
+		}
+
+		if (!need_programmable_blending)
+		{
+			fragment_ctrl &= ~RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING;
+			return true;
+		}
+
+		fragment_ctrl |= RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING;
+		return true;
 	}
 
 	std::pair<u32, u32> interleaved_range_info::calculate_required_range(u32 first, u32 count)
@@ -774,6 +1119,8 @@ namespace rsx
 
 		performance_counters.state = FIFO::state::empty;
 
+		const u64 event_flags = lv2_context->unsent_gcm_events.exchange(0);
+
 		if (Emu.IsStarting())
 		{
 			Emu.CallFromMainThread([]
@@ -783,7 +1130,7 @@ namespace rsx
 		}
 
 		// Wait for startup (TODO)
-		while (!rsx_thread_running || Emu.IsPausedOrReady())
+		while (!lv2_context || Emu.IsPausedOrReady())
 		{
 			do_context_management();
 
@@ -883,7 +1230,7 @@ namespace rsx
 			{
 				wait_pause();
 
-				if (!rsx_thread_running)
+				if (!lv2_context)
 				{
 					return;
 				}
@@ -1417,8 +1764,6 @@ namespace rsx
 	{
 		m_display.set_flip_status(CELL_GCM_DISPLAY_FLIP_STATUS_DONE);
 		vm::write32(device_addr + 0x30, 1);
-
-		rsx_thread_running = true;
 	}
 
 	void thread::free_context(u32 id)
@@ -1939,7 +2284,7 @@ namespace rsx
 		// we must block until RSX has invalidated the memory
 		// or lock m_mtx_task and do it ourselves
 
-		if (!rsx_thread_running)
+		if (!lv2_context)
 			return;
 
 		reader_lock lock(m_mtx_task);
@@ -1961,20 +2306,23 @@ namespace rsx
 		// Always flush MM if memory mapping is going to change.
 		rsx::mm_flush();
 
-		if (rsx_thread_running && address < rsx::constants::local_mem_base)
+		if (address < rsx::constants::local_mem_base)
 		{
+			const auto rsx_context = get_rsx_process_context();
+			auto& iomap_tbl = rsx_context->iomap_table;
+
 			// Each bit represents io entry to be unmapped
 			u64 unmap_status[512 / 64]{};
 
 			for (u32 ea = address >> 20, end = ea + (size >> 20); ea < end; ea++)
 			{
-				const u32 io = std::rotl<u32>(iomap_table.io[ea], 32 - 20);
+				const u32 io = std::rotl<u32>(iomap_tbl.io[ea], 32 - 20);
 
 				if (io + 1)
 				{
 					unmap_status[io / 64] |= 1ull << (io & 63);
-					iomap_table.io[ea].release(-1);
-					iomap_table.ea[io].release(-1);
+					iomap_tbl.io[ea].release(-1);
+					iomap_tbl.ea[io].release(-1);
 				}
 			}
 
@@ -2305,4 +2653,350 @@ namespace rsx
 		}
 	}
 
+	void thread::handle_emu_flip(u32 buffer)
+	{
+		if (m_queued_flip.in_progress)
+		{
+			// Rescursion not allowed!
+			return;
+		}
+
+		if (!m_queued_flip.pop(buffer))
+		{
+			// Frame was not queued before flipping
+			on_frame_end(buffer, true);
+			ensure(m_queued_flip.pop(buffer));
+		}
+
+		double limit = 0.;
+		const auto frame_limit = g_disable_frame_limit ? frame_limit_type::none : g_cfg.video.frame_limit;
+
+		switch (frame_limit)
+		{
+		case frame_limit_type::none: limit = g_cfg.core.max_cpu_preempt_count_per_frame ? static_cast<double>(g_cfg.video.vblank_rate) : 0.; break;
+		case frame_limit_type::_30: limit = 30.; break;
+		case frame_limit_type::_50: limit = 50.; break;
+		case frame_limit_type::_60: limit = 60.; break;
+ 		case frame_limit_type::_120: limit = 120.; break;
+		case frame_limit_type::display_rate: limit = get_cached_display_refresh_rate(); break;
+		case frame_limit_type::_auto: limit = static_cast<double>(g_cfg.video.vblank_rate); break;
+		case frame_limit_type::_ps3: limit = 0.; break;
+		case frame_limit_type::infinite: limit = 0.; break;
+		default:
+			break;
+		}
+
+		if (double limit2 = g_cfg.video.second_frame_limit; limit2 >= 0.1 && (limit2 < limit || !limit))
+		{
+			// Apply a second limit
+			limit = limit2;
+		}
+
+		if (limit)
+		{
+			const u64 needed_us = static_cast<u64>(1000000 / limit);
+			const u64 time = std::max<u64>(get_system_time(), target_rsx_flip_time > needed_us ? target_rsx_flip_time - needed_us : 0);
+
+			if (int_flip_index)
+			{
+				if (target_rsx_flip_time > time + 1000)
+				{
+					const auto delay_us = target_rsx_flip_time - time;
+					lv2_obj::wait_timeout(delay_us, nullptr, false);
+					performance_counters.idle_time += delay_us;
+				}
+			}
+
+			target_rsx_flip_time = std::max(time, target_rsx_flip_time) + needed_us;
+			flip_notification_count = 1;
+		}
+		else if (frame_limit == frame_limit_type::_ps3)
+		{
+			bool exit = false;
+
+			if (vblank_at_flip == umax)
+			{
+				vblank_at_flip = +vblank_count;
+				flip_notification_count = 1;
+				exit = true;
+			}
+
+			if (requested_vsync && (exit || vblank_at_flip == vblank_count))
+			{
+				// Not yet signaled, handle it later
+				async_flip_requested |= flip_request::emu_requested;
+				async_flip_buffer = buffer;
+				return;
+			}
+
+			vblank_at_flip = umax;
+		}
+		else
+		{
+			flip_notification_count = 1;
+		}
+
+		int_flip_index += flip_notification_count;
+
+		lv2_context->current_display_buffer = buffer;
+		m_queued_flip.emu_flip = true;
+		m_queued_flip.in_progress = true;
+		m_queued_flip.skip_frame |= g_cfg.video.disable_video_output && !g_cfg.video.perf_overlay.enabled;
+
+		flip(m_queued_flip);
+
+		last_guest_flip_timestamp = get_system_time() - 1000000;
+		flip_status = CELL_GCM_DISPLAY_FLIP_STATUS_DONE;
+		m_queued_flip.in_progress = false;
+
+		while (flip_notification_count--)
+		{
+			if (!isHLE)
+			{
+				sys_rsx_context_attribute(0x55555555, 0xFEC, buffer, 0, 0, 0);
+
+				if (lv2_context->unsent_gcm_events)
+				{
+					// TODO: A proper fix
+					return;
+				}
+
+				continue;
+			}
+
+			if (auto ptr = flip_handler)
+			{
+				intr_thread->cmd_list
+				({
+					{ ppu_cmd::set_args, 1 }, u64{ 1 },
+					{ ppu_cmd::lle_call, ptr },
+					{ ppu_cmd::sleep, 0 }
+				});
+
+				intr_thread->cmd_notify.store(1);
+				intr_thread->cmd_notify.notify_one();
+			}
+		}
+	}
+
+	void thread::evaluate_cpu_usage_reduction_limits()
+	{
+		const u64 max_preempt_count = g_cfg.core.max_cpu_preempt_count_per_frame;
+
+		if (!max_preempt_count)
+		{
+			frame_times.clear();
+			lv2_obj::set_yield_frequency(0, 0);
+			return;
+		}
+
+		const u64 current_time = get_system_time();
+		const u64 current_tsc = utils::get_tsc();
+		u64 preempt_count = 0;
+
+		if (frame_times.size() >= 60)
+		{
+			u64 diffs = 0;
+
+			for (usz i = 1; i < frame_times.size(); i++)
+			{
+				const u64 cur_diff = frame_times[i].timestamp - frame_times[i - 1].timestamp;
+				diffs += cur_diff;
+			}
+
+			const usz avg_frame_time = diffs / 59;
+
+			u32 lowered_delay = 0;
+			u32 raised_delay = 0;
+			bool can_reevaluate = true;
+			u64 prev_preempt_count = umax;
+
+			for (usz i = frame_times.size() - 30; i < frame_times.size(); i++)
+			{
+				if (prev_preempt_count == umax)
+				{
+					prev_preempt_count = frame_times[i].preempt_count;
+					continue;
+				}
+
+				if (prev_preempt_count != frame_times[i].preempt_count)
+				{
+					if (prev_preempt_count > frame_times[i].preempt_count)
+					{
+						lowered_delay++;
+					}
+					else if (prev_preempt_count < frame_times[i].preempt_count)
+					{
+						raised_delay++;
+					}
+
+					if (i > frame_times.size() - 30)
+					{
+						// Slow preemption count increase
+						can_reevaluate = false;
+					}
+				}
+
+				prev_preempt_count = frame_times[i].preempt_count;
+			}
+
+			preempt_count = std::min<u64>(frame_times.back().preempt_count, max_preempt_count);
+
+			u32 fails = 0;
+			u32 hard_fails = 0;
+			bool is_last_frame_a_fail = false;
+
+			auto abs_dst = [](u64 a, u64 b)
+			{
+				return a >= b ? a - b : b - a;
+			};
+
+			for (u32 i = 1; i <= frame_times.size(); i++)
+			{
+				const u64 cur_diff = (i == frame_times.size() ? current_time : frame_times[i].timestamp) - frame_times[i - 1].timestamp;
+
+				if (const u64 diff_of_diff = abs_dst(cur_diff, avg_frame_time);
+					diff_of_diff >= avg_frame_time / 7)
+				{
+					if (diff_of_diff >= avg_frame_time / 3)
+					{
+						raised_delay++;
+						hard_fails++;
+
+						if (i == frame_times.size())
+						{
+							is_last_frame_a_fail = true;
+						}
+					}
+
+					if (fails != umax)
+					{
+						fails++;
+					}
+				}
+			}
+
+			bool hard_measures_taken = false;
+			const usz fps_10 = 10'000'000 / avg_frame_time;
+
+			auto lower_preemption_count = [&]()
+			{
+				if (preempt_count >= 10)
+				{
+					preempt_count -= 10;
+				}
+				else
+				{
+					preempt_count = 0;
+				}
+
+				if ((hard_fails > 2 || fails > 20) && is_last_frame_a_fail)
+				{
+					hard_measures_taken = preempt_count > 1;
+					preempt_count = preempt_count * 7 / 8;
+					prevent_preempt_increase_tickets = 10;
+				}
+				else
+				{
+					prevent_preempt_increase_tickets = std::max<u32>(7, prevent_preempt_increase_tickets);
+				}
+			};
+
+			const u64 vblank_rate_10 = g_cfg.video.vblank_rate * 10;
+
+			if (can_reevaluate)
+			{
+				const bool is_avg_fps_ok = (abs_dst(fps_10, 300) < 3 || abs_dst(fps_10, 600) < 4 || abs_dst(fps_10, vblank_rate_10) < 4 || abs_dst(fps_10, vblank_rate_10 / 2) < 3);
+
+				if (!hard_fails && fails < 6 && is_avg_fps_ok)
+				{
+					if (prevent_preempt_increase_tickets)
+					{
+						prevent_preempt_increase_tickets--;
+					}
+					else
+					{
+						preempt_count = std::min<u64>(preempt_count + 4, max_preempt_count);
+					}
+				}
+				else
+				{
+					lower_preemption_count();
+				}
+			}
+			// Sudden FPS drop detection
+			else if ((fails > 13 || hard_fails > 2 || !(abs_dst(fps_10, 300) < 20 || abs_dst(fps_10, 600) < 30 || abs_dst(fps_10, g_cfg.video.vblank_rate * 10) < 30 || abs_dst(fps_10, g_cfg.video.vblank_rate * 10 / 2) < 20)) && lowered_delay < raised_delay && is_last_frame_a_fail)
+			{
+				lower_preemption_count();
+			}
+
+			perf_log.trace("CPU preemption control: reeval=%d, preempt_count=%llu, fails=%u, hard=%u, avg_frame_time=%llu, highered=%u, lowered=%u, taken=%u", can_reevaluate, preempt_count, fails, hard_fails, avg_frame_time, raised_delay, lowered_delay, ::g_lv2_preempts_taken.load());
+
+			if (hard_measures_taken)
+			{
+				preempt_fail_old_preempt_count = std::max<u64>(preempt_fail_old_preempt_count, std::min<u64>(frame_times.back().preempt_count, max_preempt_count));
+			}
+			else if (preempt_fail_old_preempt_count)
+			{
+				perf_log.error("Lowering current preemption count significantly due to a performance drop, if this issue persists frequently consider lowering max preemptions count to 'new-count' or lower. (old-count=%llu, new-count=%llu)", preempt_fail_old_preempt_count, preempt_count);
+				preempt_fail_old_preempt_count = 0;
+			}
+
+			const u64 tsc_diff = (current_tsc - frame_times.back().tsc);
+			const u64 time_diff = (current_time - frame_times.back().timestamp);
+			const u64 preempt_diff = tsc_diff * (1'000'000 / 30) / (time_diff * std::max<u64>(preempt_count, 1ull));
+
+			if (!preempt_count)
+			{
+				lv2_obj::set_yield_frequency(0, 0);
+			}
+			else if (abs_dst(fps_10, 300) < 30)
+			{
+				// Set an upper limit so a backoff technique would be taken if there is a sudden performance drop
+				// Allow 4% of no yield to reduce significantly the risk of stutter
+				lv2_obj::set_yield_frequency(preempt_diff, current_tsc + (tsc_diff * (1'000'000 * 96 / (30 * 100)) / time_diff));
+			}
+			else if (abs_dst(fps_10, 600) < 40)
+			{
+				// 5% for 60fps
+				lv2_obj::set_yield_frequency(preempt_diff, current_tsc + (tsc_diff * (1'000'000 * 94 / (60 * 100)) / time_diff));
+			}
+			else if (abs_dst(fps_10, vblank_rate_10) < 40)
+			{
+				lv2_obj::set_yield_frequency(preempt_diff, current_tsc + (tsc_diff * (1'000'000 * 94 / (vblank_rate_10 * 10)) / time_diff));
+			}
+			else if (abs_dst(fps_10, vblank_rate_10 / 2) < 30)
+			{
+				lv2_obj::set_yield_frequency(preempt_diff, current_tsc + (tsc_diff * (1'000'000 * 96 / ((vblank_rate_10 / 2) * 10)) / time_diff));
+			}
+			else
+			{
+				// Undetected case, last 12% is with no yield
+				lv2_obj::set_yield_frequency(preempt_diff, current_tsc + (tsc_diff * 88 / 100));
+			}
+
+			frame_times.pop_front();
+		}
+		else
+		{
+			lv2_obj::set_yield_frequency(0, 0);
+		}
+
+		frame_times.push_back(frame_time_t{preempt_count, current_time, current_tsc});
+	}
+
+	void vblank_thread::set_thread(std::shared_ptr<named_thread<std::function<void()>>> thread)
+	{
+		std::swap(m_thread, thread);
+	}
+
+	vblank_thread& vblank_thread::operator=(thread_state state)
+	{
+		if (m_thread)
+		{
+			*m_thread = state;
+		}
+
+		return *this;
+	}
 } // namespace rsx

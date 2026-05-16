@@ -26,7 +26,7 @@ namespace rsx
 		{
 			m_thread = pctrl;
 			m_ctrl = pctrl->ctrl;
-			m_iotable = &pctrl->iomap_table;
+			m_iotable = &pctrl->lv2_context->iomap_table;
 		}
 
 		u32 FIFO_control::translate_address(u32 address) const

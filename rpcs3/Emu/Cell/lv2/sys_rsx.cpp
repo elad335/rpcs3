@@ -200,6 +200,15 @@ static void set_rsx_dmactl(rsx::thread* render, rsx::context* ctx, u64 get_put)
 	}
 }
 
+void lv2_rsx_context::save(utils::serial& ar) noexcept
+{
+	ar(display_buffers, display_buffers_count, current_display_buffer);
+	ar(dma_address, iomap_table, tiles, zculls, display_buffers, display_buffers_count, current_display_buffer);
+	ar(enable_second_vhandler);
+	ar(device_addr, label_addr, main_mem_size, local_mem_size, rsx_event_port, driver_info);
+	ar(unsent_gcm_events);
+}
+
 bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3)
 {
 	if (!ctx->fw.driver_info)
@@ -627,24 +636,12 @@ error_code sys_rsx_context_free(ppu_thread& ppu, u32 context_id)
 		return CELL_EINVAL;
 	}
 
-	g_fxo->get<rsx::vblank_thread>() = thread_state::finished;
-
-	render->state += cpu_flag::ret;
-	while (render->state & cpu_flag::ret)
-	{
-		thread_ctrl::wait_for(1000);
-	}
-
-	const u32 event_port = ctx->fw.rsx_event_port;
-	const u32 queue_id = vm::_ptr<RsxDriverInfo>(ctx->fw.driver_info)->handler_queue;
-
 	if (render->get_context() == ctx)
 	{
 		render->ctrl = nullptr;
 	}
 
 	render->rsx_thread_running = false;
-	render->serialized = false;
 
 	fifo_lock.unlock();
 	render->free_context(context_id);
@@ -716,7 +713,7 @@ error_code sys_rsx_context_iomap(cpu_thread& cpu, u32 context_id, u64 io, u64 ea
 
 	for (u32 i = 0; i < size; i++)
 	{
-		auto& table = render->iomap_table;
+		auto& table = ctx->iomap_table;
 
 		// TODO: Investigate relaxed memory ordering
 		const u32 prev_ea = table.ea[io + i];
@@ -753,7 +750,7 @@ error_code sys_rsx_context_iounmap(cpu_thread& cpu, u32 context_id, u64 io, u64 
 
 	if (!ctx || ctx->fw.main_mem_size < io + size)
 	{
-		return CELL_EINVAL;
+		return { CELL_EINVAL, "context_id is 0x%x", context_id };
 	}
 
 	if (!render->is_fifo_idle(ctx))
@@ -765,7 +762,7 @@ error_code sys_rsx_context_iounmap(cpu_thread& cpu, u32 context_id, u64 io, u64 
 
 	for (const u64 end = (io >>= 20) + (size >>= 20); io < end;)
 	{
-		auto& table = render->iomap_table;
+		auto& table = ctx->iomap_table;
 
 		const u32 ea_entry = table.ea[io];
 		table.ea[io++].release(-1);
@@ -955,7 +952,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		else if (ensure(a5 == 2u))
 		{
 			// TODO: Implement its frequency as well
-			render->enable_second_vhandler.store(a4 != 4);
+			ctx->enable_second_vhandler.store(a4 != 4);
 		}
 
 		break;
@@ -1009,14 +1006,14 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		//a5 high bits = ret.pitch = (pitch / 0x100) << 8;
 		//a5 low bits = ret.format = base | ((base + ((size - 1) / 0x10000)) << 13) | (comp << 26) | (1 << 30);
 
-		ensure(a3 < std::size(render->tiles));
+		ensure(a3 < std::size(ctx->tiles));
 
 		if (!render->is_fifo_idle(ctx))
 		{
 			sys_rsx.warning("sys_rsx_context_attribute(): RSX is not idle while setting tile");
 		}
 
-		auto& tile = render->tiles[a3];
+		auto& tile = rsx_context->tiles[a3];
 
 		const u32 location = ((a4 >> 32) & 0x3) - 1;
 		const u32 offset = ((((a4 >> 32) & 0x7FFFFFFF) >> 16) * 0x10000);
@@ -1065,7 +1062,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 
 			for (u32 io = (offset >> 20), end = (range.end >> 20); io <= end; io++)
 			{
-				if (render->iomap_table.ea[io] == umax)
+				if (ctx->iomap_table.ea[io] == umax)
 				{
 					return { CELL_EINVAL, "iomap_table ea is umax" };
 				}
@@ -1091,7 +1088,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		//a6 high = status0 = (zcullDir << 1) | (zcullFormat << 2) | ((sFunc & 0xF) << 12) | (sRef << 16) | (sMask << 24);
 		//a6 low = status1 = (0x2000 << 0) | (0x20 << 16);
 
-		if (a3 >= std::size(render->zculls))
+		if (a3 >= std::size(ctx->zculls))
 		{
 			return LV1_ILLEGAL_PARAMETER_VALUE;
 		}
@@ -1195,7 +1192,6 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		// Time point is supplied in argument 4 (todo: convert it to MFTB rate and use it)
 		const u64 current_time = _sys_rsx_get_timestamp();
 
-
 		// Note: not atomic
 		driverInfo.head[a3].lastVTimeLow = static_cast<u32>(current_time);
 		driverInfo.head[a3].lastVTimeHigh = static_cast<u32>(current_time >> 32);
@@ -1263,7 +1259,7 @@ error_code sys_rsx_device_map(cpu_thread& cpu, vm::ptr<u64> dev_addr, vm::ptr<u6
 
 	std::scoped_lock lock(render->sys_rsx_mtx);
 
-	if (!render->device_addr)
+	if (!render->lv2_context->device_addr)
 	{
 		const auto area = vm::reserve_map(vm::rsx_context, 0, 0x10000000, 0x403);
 		const u32 addr = area ? area->alloc(0x100000) : 0;
@@ -1276,11 +1272,11 @@ error_code sys_rsx_device_map(cpu_thread& cpu, vm::ptr<u64> dev_addr, vm::ptr<u6
 		sys_rsx.warning("sys_rsx_device_map(): Mapped address 0x%x", addr);
 
 		*dev_addr = addr;
-		render->device_addr = addr;
+		render->lv2_context->device_addr = addr;
 		return CELL_OK;
 	}
 
-	*dev_addr = render->device_addr;
+	*dev_addr = render->lv2_context->device_addr;
 	return CELL_OK;
 }
 

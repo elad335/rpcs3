@@ -124,13 +124,22 @@ u32 gcmGetSystemFlags(u32 sdk_version, b8 is_main_memory)
 
 error_code gcmMapEaIoAddress(ppu_thread& ppu, u32 ea, u32 io, u32 size, bool is_strict);
 
+// Get currrent process RSX context
+shared_ptr<lv2_rsx_context> get_current_rsx_context()
+{
+	return ensure(idm::select<lv2_rsx_context>([&](u32 id, lv2_rsx_context&)
+	{
+		return idm::get_unlocked<lv2_rsx_context>(id);
+	}).ptr);
+}
+
 u32 gcmIoOffsetToAddress(u32 io_offs)
 {
 	u32 upper_12bits = 0;
 
 	if (io_offs < 0x20000000)
 	{
-		upper_12bits = rsx::get_current_renderer()->iomap_table.ea[io_offs >> 20];
+		upper_12bits = get_current_rsx_context()->iomap_table.ea[io_offs >> 20];
 
 		if (upper_12bits >= rsx::constants::local_mem_base)
 		{
@@ -346,7 +355,7 @@ error_code cellGcmBindTile(u8 index)
 		return CELL_GCM_ERROR_INVALID_VALUE;
 	}
 
-	rsx::get_current_renderer()->tiles[index].bound = true;
+	get_current_rsx_context()->tiles[index].bound = true;
 
 	return CELL_OK;
 }
@@ -484,9 +493,9 @@ error_code cellGcmInitInternal(ppu_thread& ppu, vm::pptr<CellGcmContextData> con
 	render->isHLE = true;
 	render->local_mem_size = gcm_cfg.local_size;
 
-	ensure(sys_rsx_device_map(ppu, vm::var<u64>{}, vm::null, 0x8) == CELL_OK);
-	const vm::var<u32> context_id;
+	vm::var<u32> context_id;
 
+	ensure(sys_rsx_device_map(ppu, vm::var<u64>{}, vm::null, 0x8) == CELL_OK);
 	ensure(sys_rsx_context_allocate(ppu, context_id, vm::var<u64>{}, vm::var<u64>{}, vm::var<u64>{}, 0, gcmGetSystemFlags(g_ps3_process_info.sdk_ver, is_main_memory)) == CELL_OK);
 	gcm_cfg.lv2_context_id = *context_id;
 
@@ -507,7 +516,7 @@ error_code cellGcmInitInternal(ppu_thread& ppu, vm::pptr<CellGcmContextData> con
 	gcm_cfg.current_config.memoryFrequency = 650000000;
 	gcm_cfg.current_config.coreFrequency = 500000000;
 
-	const u32 rsx_ctxaddr = render->device_addr;
+	const u32 rsx_ctxaddr = render->lv2_context->device_addr;
 	ensure(rsx_ctxaddr);
 
 	g_defaultCommandBufferBegin = ioAddress;
@@ -761,7 +770,7 @@ error_code cellGcmSetTileInfo(u8 index, u8 location, u32 offset, u32 size, u32 p
 
 	const auto render = rsx::get_current_renderer();
 
-	auto& tile = render->tiles[index];
+	auto& tile = get_current_rsx_context()->tiles[index];
 	tile.location = location;
 	tile.offset = offset;
 	tile.size = size;
@@ -881,7 +890,7 @@ error_code cellGcmUnbindTile(u8 index)
 		return CELL_GCM_ERROR_INVALID_VALUE;
 	}
 
-	rsx::get_current_renderer()->tiles[index].bound = false;
+	get_current_rsx_context()->tiles[index].bound = false;
 
 	return CELL_OK;
 }
@@ -895,7 +904,7 @@ error_code cellGcmUnbindZcull(u8 index)
 		return CELL_GCM_ERROR_INVALID_VALUE;
 	}
 
-	rsx::get_current_renderer()->zculls[index].bound = false;
+	get_current_rsx_context()->zculls[index].bound = false;
 
 	return CELL_OK;
 }
@@ -1467,7 +1476,7 @@ error_code cellGcmSetTile(u8 index, u8 location, u32 offset, u32 size, u32 pitch
 
 	const auto render = rsx::get_current_renderer();
 
-	auto& tile = render->tiles[index];
+	auto& tile = get_current_rsx_context()->tiles[index];
 	tile.location = location;
 	tile.offset = offset;
 	tile.size = size;

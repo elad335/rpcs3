@@ -73,9 +73,10 @@ namespace rsx
 	public:
 		// FIFO
 		std::unique_ptr<FIFO::FIFO_control> fifo_ctrl;
-		atomic_t<bool> rsx_thread_running{ false };
 		std::vector<std::pair<u32, u32>> dump_callstack_list() const override;
 		void dump_misc(std::string& ret, std::any& custom_data) const override;
+		struct ::lv2_rsx_context* lv2_context = nullptr;
+		RsxDmaControl* ctrl = nullptr;
 
 	protected:
 		FIFO::flattening_helper m_flattener;

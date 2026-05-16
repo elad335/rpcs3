@@ -768,7 +768,7 @@ namespace rsx
 				return;
 			}
 
-			const u32 addr = RSX(ctx)->iomap_table.get_addr(0xf100000 + (index * 0x40));
+			const u32 addr = RSX(ctx)->lv2_context->iomap_table.get_addr(0xf100000 + (index * 0x40));
 			ensure(addr != umax);
 
 			// Notify ticks are strongly ordered

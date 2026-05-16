@@ -540,7 +540,6 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	u32 buffer_width = display_buffer.width;
 	u32 buffer_height = display_buffer.height;
 	u32 buffer_pitch = display_buffer.pitch;
-
 	u32 av_format;
 	const auto& avconfig = g_fxo->get<rsx::avconf>();
 
