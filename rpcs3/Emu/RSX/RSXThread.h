@@ -76,6 +76,8 @@ namespace rsx
 		std::vector<std::pair<u32, u32>> dump_callstack_list() const override;
 		void dump_misc(std::string& ret, std::any& custom_data) const override;
 		struct ::lv2_rsx_context* lv2_context = nullptr;
+		struct ::lv2_rsx_process_info* lv2_rsx_process = nullptr;
+		u32 lv2_context_id = 0;
 		RsxDmaControl* ctrl = nullptr;
 
 	protected:
@@ -85,6 +87,9 @@ namespace rsx
 		u32 restore_fifo_cmd = 0;
 		u32 restore_fifo_count = 0;
 		u32 restore_fifo_position  = 0;
+
+		void decide_rsx_context_queue(u64 game_priority, u64 operating_system_priority);
+		std::map<u32, u32> rsx_context_queue;
 
 		// Occlusion query
 		std::unique_ptr<reports::ZCULL_control> zcull_ctrl;
@@ -136,6 +141,7 @@ namespace rsx
 		u32 last_code_jump = 0;
 		u32 last_sema_cmd = 0;
 		u32 last_sema_addr = 0;
+		shared_mutex sys_rsx_mtx;
 		atomic_t<u32> external_interrupt_lock{ 0 };
 		atomic_t<bool> external_interrupt_ack{ false };
 		atomic_t<u32> is_initialized{0};

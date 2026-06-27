@@ -21,6 +21,7 @@
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/timers.hpp"
 #include "Emu/Cell/lv2/sys_event.h"
+#include "Emu/Cell/lv2/sys_process.h"
 #include "Emu/Cell/lv2/sys_time.h"
 #include "Emu/Cell/Modules/cellGcmSys.h"
 #include "util/serialization_ext.hpp"
@@ -130,7 +131,9 @@ namespace rsx
 		case CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER:
 		case CELL_GCM_LOCATION_LOCAL:
 		{
-			if (offset < render->local_mem_size && render->local_mem_size - offset >= size_to_check)
+			const u32 local_size = render->lv2_rsx_process->local_mem_size;
+
+			if (offset < local_size && local_size - offset >= size_to_check)
 			{
 				return rsx::constants::local_mem_base + offset;
 			}
@@ -234,7 +237,7 @@ namespace rsx
 		{
 			if (offset < 0x100000 /*&& (offset % 0x10) == 0*/)
 			{
-				return render->lv2_context->device_addr + offset;
+				return render->lv2_rsx_process->device_addr[8] + offset;
 			}
 
 			// TODO: What happens here? It could wrap around or access other segments of rsx internal memory etc
@@ -498,7 +501,7 @@ namespace rsx
 			// The alternative would be re-iterating again over all of them
 			if (get_location(real_offset_address) == CELL_GCM_LOCATION_LOCAL)
 			{
-				if (utils::add_saturate<u32>(real_offset_address - rsx::constants::local_mem_base, (_max_index + 1) * attribute_stride) <= render->local_mem_size)
+				if (utils::add_saturate<u32>(real_offset_address - rsx::constants::local_mem_base, (_max_index + 1) * attribute_stride) <= render->lv2_rsx_process->local_mem_size)
 				{
 					break;
 				}
@@ -1119,7 +1122,7 @@ namespace rsx
 
 		performance_counters.state = FIFO::state::empty;
 
-		const u64 event_flags = lv2_context->unsent_gcm_events.exchange(0);
+		const u64 event_flags = lv2_context ? lv2_context->unsent_gcm_events.exchange(0) : 0;
 
 		if (Emu.IsStarting())
 		{
@@ -1145,8 +1148,10 @@ namespace rsx
 				return;
 			}
 
-			thread_ctrl::wait_for(1000);
+			cpu_wait({});
 		}
+
+		decide_rsx_context_queue(0, 0);
 
 		performance_counters.state = FIFO::state::running;
 
@@ -1692,7 +1697,7 @@ namespace rsx
 		{
 			std::lock_guard lock(m_mtx_task);
 
-			m_invalidated_memory_range = utils::address_range32::start_end(0x2 << 28, constants::local_mem_base + local_mem_size - 1);
+			m_invalidated_memory_range = utils::address_range32::start_end(0x2 << 28, constants::local_mem_base + lv2_rsx_process->local_mem_size - 1);
 			handle_invalidated_memory_range();
 		}
 
@@ -1727,6 +1732,763 @@ namespace rsx
 	void thread::on_framebuffer_options_changed(u32 opt)
 	{
 		m_ctx->core.graph().on_framebuffer_options_changed(opt);
+
+		if (m_graphics_state & rsx::rtt_config_dirty)
+		{
+			// Nothing to do
+			return;
+		}
+
+		auto set_zeta_write_enabled = [&](bool state)
+		{
+			if (state == m_framebuffer_layout.zeta_write_enabled)
+			{
+				return;
+			}
+
+			if (m_graphics_state & rsx::zeta_address_is_cyclic)
+			{
+				m_graphics_state |= rsx::fragment_program_state_dirty;
+			}
+			m_framebuffer_layout.zeta_write_enabled = state;
+		};
+
+		auto evaluate_depth_buffer_state = [&]()
+		{
+			const bool zeta_write_en = (rsx::method_registers.depth_test_enabled() && rsx::method_registers.depth_write_enabled());
+			set_zeta_write_enabled(zeta_write_en);
+		};
+
+		auto evaluate_stencil_buffer_state = [&]()
+		{
+			if (!m_framebuffer_layout.zeta_write_enabled &&
+				rsx::method_registers.stencil_test_enabled() &&
+				is_depth_stencil_format(m_framebuffer_layout.depth_format))
+			{
+				// Check if stencil data is modified
+				auto mask = rsx::method_registers.stencil_mask();
+				bool active_write_op = (rsx::method_registers.stencil_op_zpass() != rsx::stencil_op::keep ||
+					rsx::method_registers.stencil_op_fail() != rsx::stencil_op::keep ||
+					rsx::method_registers.stencil_op_zfail() != rsx::stencil_op::keep);
+
+				if ((!mask || !active_write_op) && rsx::method_registers.two_sided_stencil_test_enabled())
+				{
+					mask |= rsx::method_registers.back_stencil_mask();
+					active_write_op |= (rsx::method_registers.back_stencil_op_zpass() != rsx::stencil_op::keep ||
+						rsx::method_registers.back_stencil_op_fail() != rsx::stencil_op::keep ||
+						rsx::method_registers.back_stencil_op_zfail() != rsx::stencil_op::keep);
+				}
+
+				set_zeta_write_enabled(mask && active_write_op);
+			}
+		};
+
+		auto evaluate_color_buffer_state = [&]() -> bool
+		{
+			const auto mrt_buffers = rsx::utility::get_rtt_indexes(m_framebuffer_layout.target);
+			bool any_found = false;
+
+			for (uint i = 0; i < mrt_buffers.size(); ++i)
+			{
+				if (REGS(m_ctx)->color_write_enabled(i))
+				{
+					const auto real_index = mrt_buffers[i];
+					m_framebuffer_layout.color_write_enabled[real_index] = true;
+					any_found = true;
+				}
+			}
+
+			on_framebuffer_layout_updated();
+			return any_found;
+		};
+
+		auto evaluate_depth_buffer_contested = [&]()
+		{
+			if (m_framebuffer_layout.zeta_address) [[likely]]
+			{
+				// Nothing to do, depth buffer already exists
+				return false;
+			}
+
+			// Check if depth read/write is enabled
+			if (m_framebuffer_layout.zeta_write_enabled ||
+				rsx::method_registers.depth_test_enabled())
+			{
+				return true;
+			}
+
+			// Check if stencil read is enabled
+			if (is_depth_stencil_format(m_framebuffer_layout.depth_format) &&
+				rsx::method_registers.stencil_test_enabled())
+			{
+				return true;
+			}
+
+			return false;
+		};
+
+		switch (opt)
+		{
+		case NV4097_SET_DEPTH_TEST_ENABLE:
+		case NV4097_SET_DEPTH_MASK:
+		case NV4097_SET_DEPTH_FUNC:
+		{
+			evaluate_depth_buffer_state();
+
+			if (m_graphics_state.test(rsx::rtt_config_contested) && evaluate_depth_buffer_contested())
+			{
+				m_graphics_state.set(rsx::rtt_config_dirty);
+			}
+			break;
+		}
+		case NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE:
+		case NV4097_SET_STENCIL_TEST_ENABLE:
+		case NV4097_SET_STENCIL_MASK:
+		case NV4097_SET_STENCIL_OP_ZPASS:
+		case NV4097_SET_STENCIL_OP_FAIL:
+		case NV4097_SET_STENCIL_OP_ZFAIL:
+		case NV4097_SET_BACK_STENCIL_MASK:
+		case NV4097_SET_BACK_STENCIL_OP_ZPASS:
+		case NV4097_SET_BACK_STENCIL_OP_FAIL:
+		case NV4097_SET_BACK_STENCIL_OP_ZFAIL:
+		{
+			// Stencil takes a back seat to depth buffer stuff
+			evaluate_depth_buffer_state();
+
+			if (!m_framebuffer_layout.zeta_write_enabled)
+			{
+				evaluate_stencil_buffer_state();
+			}
+
+			if (m_graphics_state.test(rsx::rtt_config_contested) && evaluate_depth_buffer_contested())
+			{
+				m_graphics_state.set(rsx::rtt_config_dirty);
+			}
+			break;
+		}
+		case NV4097_SET_COLOR_MASK:
+		case NV4097_SET_COLOR_MASK_MRT:
+		{
+			if (!m_graphics_state.test(rsx::rtt_config_contested)) [[likely]]
+			{
+				// Update write masks and continue
+				evaluate_color_buffer_state();
+			}
+			else
+			{
+				bool old_state = false;
+				for (const auto& enabled : m_framebuffer_layout.color_write_enabled)
+				{
+					if (old_state = enabled; old_state) break;
+				}
+
+				const auto new_state = evaluate_color_buffer_state();
+				if (!old_state && new_state)
+				{
+					// Color buffers now in use
+					m_graphics_state.set(rsx::rtt_config_dirty);
+				}
+			}
+			break;
+		}
+		default:
+			rsx_log.fatal("Unhandled framebuffer option changed 0x%x", opt);
+			break;
+		}
+	}
+
+	void thread::on_framebuffer_layout_updated()
+	{
+		if (m_graphics_state.test(rsx::fragment_program_state_dirty))
+		{
+			return;
+		}
+
+		const auto target = REGS(m_ctx)->surface_color_target();
+		if (rsx::utility::get_mrt_buffers_count(target) == current_fragment_program.mrt_buffers_count)
+		{
+			return;
+		}
+
+		m_graphics_state |= rsx::fragment_program_state_dirty;
+	}
+
+	bool thread::get_scissor(areau& region, bool clip_viewport)
+	{
+		if (!m_graphics_state.test(rsx::pipeline_state::scissor_config_state_dirty))
+		{
+			if (clip_viewport == m_graphics_state.test(rsx::pipeline_state::scissor_setup_clipped))
+			{
+				// Nothing to do
+				return false;
+			}
+		}
+
+		m_graphics_state.clear(rsx::pipeline_state::scissor_config_state_dirty | rsx::pipeline_state::scissor_setup_clipped);
+
+		u16 x1, x2, y1, y2;
+
+		u16 scissor_x = rsx::method_registers.scissor_origin_x();
+		u16 scissor_w = rsx::method_registers.scissor_width();
+		u16 scissor_y = rsx::method_registers.scissor_origin_y();
+		u16 scissor_h = rsx::method_registers.scissor_height();
+
+		if (clip_viewport)
+		{
+			u16 raster_x = rsx::method_registers.viewport_origin_x();
+			u16 raster_w = rsx::method_registers.viewport_width();
+			u16 raster_y = rsx::method_registers.viewport_origin_y();
+			u16 raster_h = rsx::method_registers.viewport_height();
+
+			// Get the minimum area between these two
+			x1 = std::max(scissor_x, raster_x);
+			y1 = std::max(scissor_y, raster_y);
+			x2 = std::min(scissor_x + scissor_w, raster_x + raster_w);
+			y2 = std::min(scissor_y + scissor_h, raster_y + raster_h);
+
+			m_graphics_state |= rsx::pipeline_state::scissor_setup_clipped;
+		}
+		else
+		{
+			x1 = scissor_x;
+			x2 = scissor_x + scissor_w;
+			y1 = scissor_y;
+			y2 = scissor_y + scissor_h;
+		}
+
+		if (x2 <= x1 ||
+			y2 <= y1 ||
+			x1 >= rsx::method_registers.window_clip_horizontal() ||
+			y1 >= rsx::method_registers.window_clip_vertical())
+		{
+			m_graphics_state |= rsx::pipeline_state::scissor_setup_invalid;
+			m_graphics_state.clear(rsx::rtt_config_valid);
+			return false;
+		}
+
+		if (m_graphics_state & rsx::pipeline_state::scissor_setup_invalid)
+		{
+			m_graphics_state.clear(rsx::pipeline_state::scissor_setup_invalid);
+			m_graphics_state.set(rsx::rtt_config_valid);
+		}
+
+		std::tie(region.x1, region.y1) = rsx::apply_resolution_scale<false>(resolution_scaling_config, x1, y1, m_framebuffer_layout.width, m_framebuffer_layout.height);
+		std::tie(region.x2, region.y2) = rsx::apply_resolution_scale<true>(resolution_scaling_config, x2, y2, m_framebuffer_layout.width, m_framebuffer_layout.height);
+
+		return true;
+	}
+
+	rsx::flags32_t thread::get_fragment_program_export_config()
+	{
+		u32 expected_ctrl = 0;
+
+		// Programmable blending
+		if (backend_config.supports_programmable_blending)
+		{
+			expected_ctrl = current_fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING;
+
+			if (m_graphics_state.test(rsx::pipeline_config_dirty))
+			{
+				evaluate_programmable_blending_state(m_ctx, expected_ctrl);
+			}
+		}
+
+		// Resolve MSAA here if needed
+		if (!!(expected_ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING) &&
+			REGS(m_ctx)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
+			backend_config.supports_hw_msaa)
+		{
+			expected_ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
+		}
+
+		// Depth compare
+		if (!g_cfg.video.emulate_depth_compare) [[ likely ]]
+		{
+			return expected_ctrl;
+		}
+
+		if (REGS(m_ctx)->current_draw_clause.classify_mode() != primitive_class::polygon)
+		{
+			return expected_ctrl;
+		}
+
+		if (m_framebuffer_layout.zeta_address &&
+			REGS(m_ctx)->depth_test_enabled() &&
+			REGS(m_ctx)->depth_func() == rsx::comparison_function::equal)
+		{
+			expected_ctrl |= RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE;
+		}
+
+		// Resolve MSAA here if needed
+		if ((expected_ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE | RSX_SHADER_CONTROL_ROP_MULTISAMPLED)) == RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE &&
+			REGS(m_ctx)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
+			backend_config.supports_hw_msaa)
+		{
+			expected_ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
+		}
+
+		return expected_ctrl;
+	}
+
+	void thread::prefetch_fragment_program()
+	{
+		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_ucode_dirty))
+		{
+			return;
+		}
+
+		m_graphics_state.clear(rsx::pipeline_state::fragment_program_ucode_dirty);
+
+		// Request for update of fragment constants if the program block is invalidated
+		m_graphics_state |= rsx::pipeline_state::fragment_constants_dirty;
+
+		const auto [program_offset, program_location] = method_registers.shader_program_address();
+		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
+
+		auto data_ptr = vm::base(rsx::get_address(program_offset, program_location));
+		current_fp_metadata = program_hash_util::fragment_program_utils::analyse_fragment_program(data_ptr);
+
+		current_fragment_program.data = (static_cast<u8*>(data_ptr) + current_fp_metadata.program_start_offset);
+		current_fragment_program.offset = program_offset + current_fp_metadata.program_start_offset;
+		current_fragment_program.ucode_length = current_fp_metadata.program_ucode_length;
+		current_fragment_program.total_length = current_fp_metadata.program_ucode_length + current_fp_metadata.program_start_offset;
+		current_fragment_program.texture_state.import(current_fp_texture_state, current_fp_metadata.referenced_textures_mask);
+		current_fragment_program.valid = true;
+
+		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_state_dirty))
+		{
+			// Verify current texture state is valid
+			for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+			{
+				if (!(textures_ref & 1)) continue;
+
+				if (m_textures_dirty[i])
+				{
+					m_graphics_state |= rsx::pipeline_state::fragment_program_state_dirty;
+					break;
+				}
+			}
+		}
+
+		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_state_dirty) &&
+			(prev_textures_reference_mask != current_fp_metadata.referenced_textures_mask))
+		{
+			// If different textures are used, upload their coefficients.
+			// The texture parameters transfer routine is optimized and only writes data for textures consumed by the ucode.
+			m_graphics_state |= rsx::pipeline_state::fragment_texture_state_dirty;
+		}
+	}
+
+	void thread::prefetch_vertex_program()
+	{
+		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_ucode_dirty))
+		{
+			return;
+		}
+
+		m_graphics_state.clear(rsx::pipeline_state::vertex_program_ucode_dirty);
+
+		// Reload transform constants unconditionally for now
+		m_graphics_state |= rsx::pipeline_state::transform_constants_dirty;
+
+		const u32 transform_program_start = rsx::method_registers.transform_program_start();
+		current_vertex_program.data.reserve(512 * 4);
+		current_vertex_program.jump_table.clear();
+
+		current_vp_metadata = program_hash_util::vertex_program_utils::analyse_vertex_program
+		(
+			method_registers.transform_program.data(),  // Input raw block
+			transform_program_start,                    // Address of entry point
+			current_vertex_program                      // [out] Program object
+		);
+
+		current_vertex_program.texture_state.import(current_vp_texture_state, current_vp_metadata.referenced_textures_mask);
+
+		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_state_dirty))
+		{
+			// Verify current texture state is valid
+			for (u32 textures_ref = current_vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+			{
+				if (!(textures_ref & 1)) continue;
+
+				if (m_vertex_textures_dirty[i])
+				{
+					m_graphics_state |= rsx::pipeline_state::vertex_program_state_dirty;
+					break;
+				}
+			}
+		}
+	}
+
+	void thread::analyse_current_rsx_pipeline()
+	{
+		m_program_cache_hint.invalidate(m_graphics_state.load());
+
+		if (u32 export_ctrl = get_fragment_program_export_config();
+			(current_fragment_program.ctrl & fs_export_config_mask) != export_ctrl)
+		{
+			// Update control bits for immediate consumers
+			current_fragment_program.ctrl &= ~fs_export_config_mask;
+			current_fragment_program.ctrl |= export_ctrl;
+
+			// Signal backend to reload pipeline
+			m_graphics_state.set(rsx::pipeline_state::fragment_program_state_dirty);
+		}
+
+		prefetch_vertex_program();
+		prefetch_fragment_program();
+	}
+
+	void thread::get_current_vertex_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::vertex_textures_count>& sampler_descriptors)
+	{
+		if (m_graphics_state.test(rsx::pipeline_state::xform_instancing_state_dirty))
+		{
+			current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
+			if (rsx::method_registers.current_draw_clause.is_trivial_instanced_draw)
+			{
+				current_vertex_program.ctrl |= RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
+			}
+
+			m_graphics_state.clear(rsx::pipeline_state::xform_instancing_state_dirty);
+
+			// Emit invalidate here in case ucode is actually clean
+			m_program_cache_hint.invalidate_vertex_program(current_vertex_program);
+		}
+
+		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_dirty))
+		{
+			return;
+		}
+
+		ensure(!m_graphics_state.test(rsx::pipeline_state::vertex_program_ucode_dirty));
+		current_vertex_program.output_mask = rsx::method_registers.vertex_attrib_output_mask();
+
+		current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_FLAT_SHADING;
+		if (REGS(0)->shade_mode() == rsx::shading_mode::flat &&
+			backend_config.supports_last_provoking_vertex)
+		{
+			current_vertex_program.ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
+		}
+
+		for (u32 textures_ref = current_vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+		{
+			if (!(textures_ref & 1)) continue;
+
+			const auto &tex = rsx::method_registers.vertex_textures[i];
+			if (tex.enabled() && (current_vp_metadata.referenced_textures_mask & (1 << i)))
+			{
+				current_vp_texture_state.clear(i);
+				current_vp_texture_state.set_dimension(sampler_descriptors[i]->image_type, i);
+
+				if (backend_config.supports_hw_msaa &&
+					sampler_descriptors[i]->samples > 1)
+				{
+					current_vp_texture_state.multisampled_textures |= (1 << i);
+				}
+			}
+		}
+
+		current_vertex_program.texture_state.import(current_vp_texture_state, current_vp_metadata.referenced_textures_mask);
+
+		m_program_cache_hint.invalidate_vertex_program(current_vertex_program);
+	}
+
+	void thread::get_current_fragment_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::fragment_textures_count>& sampler_descriptors)
+	{
+		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_dirty))
+		{
+			return;
+		}
+
+		ensure(!m_graphics_state.test(rsx::pipeline_state::fragment_program_ucode_dirty));
+
+		m_graphics_state.clear(rsx::pipeline_state::fragment_program_dirty);
+
+		current_fragment_program.ctrl &= fs_export_config_mask;
+		current_fragment_program.ctrl |= REGS(m_ctx)->shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL);
+		current_fragment_program.texcoord_control_mask = REGS(m_ctx)->texcoord_control_mask();
+		current_fragment_program.two_sided_lighting = REGS(m_ctx)->two_side_light_en();
+		current_fragment_program.mrt_buffers_count = rsx::utility::get_mrt_buffers_count(REGS(m_ctx)->surface_color_target());
+
+		if (REGS(m_ctx)->shade_mode() == rsx::shading_mode::flat &&
+			backend_config.supports_last_provoking_vertex)
+		{
+			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
+		}
+
+		if (REGS(m_ctx)->current_draw_clause.classify_mode() == primitive_class::polygon)
+		{
+			if (!backend_config.supports_normalized_barycentrics)
+			{
+				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ATTRIBUTE_INTERPOLATION;
+			}
+
+			if (REGS(m_ctx)->polygon_stipple_enabled())
+			{
+				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_POLYGON_STIPPLE;
+			}
+		}
+		else if (REGS(m_ctx)->point_sprite_enabled() &&
+			REGS(m_ctx)->current_draw_clause.primitive == primitive_type::points)
+		{
+			// Set high word of the control mask to store point sprite control
+			current_fragment_program.texcoord_control_mask |= u32(REGS(m_ctx)->point_sprite_control_mask()) << 16;
+		}
+
+		if (REGS(m_ctx)->alpha_test_enabled())
+		{
+			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ALPHA_TEST;
+		}
+
+		if (REGS(m_ctx)->msaa_alpha_to_coverage_enabled())
+		{
+			const bool is_multiple_samples = REGS(m_ctx)->surface_antialias() != rsx::surface_antialiasing::center_1_sample;
+			if (!backend_config.supports_hw_a2c || (!is_multiple_samples && !backend_config.supports_hw_a2c_1spp))
+			{
+				// Emulation required
+				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ALPHA_TO_COVERAGE;
+			}
+		}
+
+		// Check if framebuffer is actually an XRGB format and not a WZYX format
+		switch (REGS(m_ctx)->surface_color())
+		{
+		case rsx::surface_color_format::w16z16y16x16:
+		case rsx::surface_color_format::w32z32y32x32:
+		case rsx::surface_color_format::x32:
+			// These behave very differently from "normal" formats.
+			break;
+		default:
+			// Integer framebuffer formats. These can support sRGB output as well as some special rules for output quantization.
+			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER;
+			if (!(current_fragment_program.ctrl & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS) && // Cannot output sRGB from 32-bit registers
+				REGS(m_ctx)->framebuffer_srgb_enabled())
+			{
+				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER;
+			}
+			if (REGS(m_ctx)->surface_is_swizzle_remapped())
+			{
+				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP;
+			}
+			break;
+		}
+
+		const bool zeta_was_cyclic = m_graphics_state & rsx::zeta_address_is_cyclic;
+		m_graphics_state.clear(rsx::zeta_address_is_cyclic);
+
+		for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+		{
+			if (!(textures_ref & 1)) continue;
+
+			auto &tex = REGS(m_ctx)->fragment_textures[i];
+			current_fp_texture_state.clear(i);
+
+			if (!tex.enabled() || sampler_descriptors[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED)
+			{
+				continue;
+			}
+
+			std::memcpy(
+				current_fragment_program.texture_params[i].scale,
+				sampler_descriptors[i]->texcoord_xform.scale,
+				sizeof(sampler_descriptors[i]->texcoord_xform.scale) * 2); // Copy scale and bias together
+
+			current_fragment_program.texture_params[i].remap = tex.remap();
+
+			m_graphics_state |= rsx::pipeline_state::fragment_texture_state_dirty;
+
+			u32 texture_control = 0;
+			current_fp_texture_state.set_dimension(sampler_descriptors[i]->image_type, i);
+
+			if (sampler_descriptors[i]->texcoord_xform.clamp)
+			{
+				std::memcpy(
+					current_fragment_program.texture_params[i].clamp_min,
+					sampler_descriptors[i]->texcoord_xform.clamp_min,
+					sizeof(sampler_descriptors[i]->texcoord_xform.clamp_min) * 2); // Copy clamp_min and clamp_max together
+
+				texture_control |= (1 << rsx::texture_control_bits::CLAMP_TEXCOORDS_BIT);
+			}
+
+			if (tex.alpha_kill_enabled())
+			{
+				//alphakill can be ignored unless a valid comparison function is set
+				texture_control |= (1 << texture_control_bits::ALPHAKILL);
+				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_TEXTURE_ALPHA_KILL;
+			}
+
+			//const u32 texaddr = rsx::get_address(tex.offset(), tex.location());
+			const u32 raw_format = tex.format();
+			const u32 format = raw_format & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
+
+			if (raw_format & CELL_GCM_TEXTURE_UN)
+			{
+				if (tex.min_filter() == rsx::texture_minify_filter::nearest ||
+					tex.mag_filter() == rsx::texture_magnify_filter::nearest)
+				{
+					// Subpixel offset so that (X + bias) * scale will round correctly.
+					// This is done to work around fdiv precision issues in some GPUs (NVIDIA)
+					// We apply the simplification where (x + bias) * z = xz + zbias here.
+					constexpr auto subpixel_bias = 0.01f;
+					current_fragment_program.texture_params[i].bias[0] += (subpixel_bias * current_fragment_program.texture_params[i].scale[0]);
+					current_fragment_program.texture_params[i].bias[1] += (subpixel_bias * current_fragment_program.texture_params[i].scale[1]);
+					current_fragment_program.texture_params[i].bias[2] += (subpixel_bias * current_fragment_program.texture_params[i].scale[2]);
+				}
+			}
+
+			if (backend_config.supports_hw_msaa && sampler_descriptors[i]->samples > 1)
+			{
+				current_fp_texture_state.multisampled_textures |= (1 << i);
+				texture_control |= (static_cast<u32>(tex.zfunc()) << texture_control_bits::DEPTH_COMPARE_OP);
+				texture_control |= (static_cast<u32>(tex.mag_filter() != rsx::texture_magnify_filter::nearest) << texture_control_bits::FILTERED_MAG);
+				texture_control |= (static_cast<u32>(tex.min_filter() != rsx::texture_minify_filter::nearest) << texture_control_bits::FILTERED_MIN);
+				texture_control |= (((tex.format() & CELL_GCM_TEXTURE_UN) >> 6) << texture_control_bits::UNNORMALIZED_COORDS);
+
+				if (rsx::is_texcoord_wrapping_mode(tex.wrap_s()))
+				{
+					texture_control |= (1 << texture_control_bits::WRAP_S);
+				}
+
+				if (rsx::is_texcoord_wrapping_mode(tex.wrap_t()))
+				{
+					texture_control |= (1 << texture_control_bits::WRAP_T);
+				}
+
+				if (rsx::is_texcoord_wrapping_mode(tex.wrap_r()))
+				{
+					texture_control |= (1 << texture_control_bits::WRAP_R);
+				}
+			}
+
+			if (sampler_descriptors[i]->format_class != RSX_FORMAT_CLASS_COLOR)
+			{
+				switch (sampler_descriptors[i]->format_class)
+				{
+				case RSX_FORMAT_CLASS_DEPTH16_FLOAT:
+				case RSX_FORMAT_CLASS_DEPTH24_FLOAT_X8_PACK32:
+					texture_control |= (1 << texture_control_bits::DEPTH_FLOAT);
+					break;
+				default:
+					break;
+				}
+
+				switch (format)
+				{
+				case CELL_GCM_TEXTURE_A8R8G8B8:
+				case CELL_GCM_TEXTURE_D8R8G8B8:
+				{
+					// Emulate bitcast in shader
+					current_fp_texture_state.redirected_textures |= (1 << i);
+					const auto float_en = (sampler_descriptors[i]->format_class == RSX_FORMAT_CLASS_DEPTH24_FLOAT_X8_PACK32)? 1 : 0;
+					texture_control |= (float_en << texture_control_bits::DEPTH_FLOAT);
+					break;
+				}
+				case CELL_GCM_TEXTURE_X16:
+				{
+					// A simple way to quickly read DEPTH16 data without shadow comparison
+					break;
+				}
+				case CELL_GCM_TEXTURE_DEPTH16:
+				case CELL_GCM_TEXTURE_DEPTH24_D8:
+				case CELL_GCM_TEXTURE_DEPTH16_FLOAT:
+				case CELL_GCM_TEXTURE_DEPTH24_D8_FLOAT:
+				{
+					// Natively supported Z formats with shadow comparison feature
+					const auto compare_mode = tex.zfunc();
+					if (!tex.alpha_kill_enabled() &&
+						compare_mode < rsx::comparison_function::always &&
+						compare_mode > rsx::comparison_function::never)
+					{
+						current_fp_texture_state.shadow_textures |= (1 << i);
+					}
+					break;
+				}
+				default:
+					rsx_log.error("Depth texture bound to pipeline with unexpected format 0x%X", format);
+				}
+
+				if (sampler_descriptors[i]->is_cyclic_reference &&
+					m_framebuffer_layout.zeta_address != 0 &&
+					!g_cfg.video.strict_rendering_mode &&
+					g_cfg.video.shader_precision != gpu_preset_level::low)
+				{
+					m_graphics_state |= rsx::zeta_address_is_cyclic;
+
+					if (!(current_fragment_program.ctrl & (CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_META_USES_DISCARD | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
+						m_framebuffer_layout.zeta_write_enabled)
+					{
+						current_fragment_program.ctrl |= RSX_SHADER_CONTROL_DISABLE_EARLY_Z;
+					}
+				}
+			}
+			else if (!backend_config.supports_hw_renormalization /* &&
+				tex.min_filter() == rsx::texture_minify_filter::nearest &&
+				tex.mag_filter() == rsx::texture_magnify_filter::nearest*/)
+			{
+				// FIXME: This check should only apply to point-sampled textures. However, it severely regresses some games (id tech 5).
+				// This is because even when filtering is active, the error from the PS3 texture expansion still applies.
+				// A proper fix is to expand these formats into BGRA8 when high texture precision is required. That requires different GUI settings and inflation shaders, so it will be handled separately.
+
+				switch (format)
+				{
+				case CELL_GCM_TEXTURE_A1R5G5B5:
+				case CELL_GCM_TEXTURE_A4R4G4B4:
+				case CELL_GCM_TEXTURE_D1R5G5B5:
+				case CELL_GCM_TEXTURE_R5G5B5A1:
+				case CELL_GCM_TEXTURE_R5G6B5:
+				case CELL_GCM_TEXTURE_R6G5B5:
+					texture_control |= (1 << texture_control_bits::RENORMALIZE);
+					current_fragment_program.ctrl |= RSX_SHADER_CONTROL_TEXTURE_FORMAT_CONVERT;
+					break;
+				default:
+					break;
+				}
+			}
+
+			if (const auto& format_ex = sampler_descriptors[i]->format_ex; format_ex.features != 0)
+			{
+				texture_control |= format_ex.texel_remap_control;
+				texture_control |= format_ex.features << texture_control_bits::FORMAT_FEATURES_OFFSET;
+
+				if (format_ex.texel_remap_control)
+				{
+					current_fragment_program.ctrl |= RSX_SHADER_CONTROL_TEXTURE_FORMAT_CONVERT;
+				}
+
+				if (current_fp_metadata.bx2_texture_reads_mask)
+				{
+					current_fragment_program.ctrl |= RSX_SHADER_CONTROL_TEXTURE_FORMAT_CONVERT;
+
+					const u32 remap_hi = tex.decoded_remap().shuffle_mask_bits(0xFu);
+					current_fragment_program.texture_params[i].remap &= ~(0xFu << 16u);
+					current_fragment_program.texture_params[i].remap |= (remap_hi << 16u);
+				}
+			}
+
+			current_fragment_program.texture_params[i].control = texture_control;
+		}
+
+		// Update texture configuration
+		current_fragment_program.texture_state.import(current_fp_texture_state, current_fp_metadata.referenced_textures_mask);
+
+		//Sanity checks
+		if (current_fragment_program.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT)
+		{
+			//Check that the depth stage is not disabled
+			if (!REGS(m_ctx)->depth_test_enabled())
+			{
+				rsx_log.trace("FS exports depth component but depth test is disabled (INVALID_OPERATION)");
+			}
+		}
+
+		m_program_cache_hint.invalidate_fragment_program(current_fragment_program);
+
+		if (zeta_was_cyclic && zeta_was_cyclic != m_graphics_state.test(rsx::zeta_address_is_cyclic))
+		{
+			// Forced "fall-out" barrier. This is a special case for Z buffers because they can be cyclic without writes.
+			// That condition can cause early-Z in a later call to introduce data hazard in previous cyclic draws.
+			m_graphics_state |= rsx::zeta_address_cyclic_barrier;
+		}
 	}
 
 	bool thread::invalidate_fragment_program(u32 dst_dma, u32 dst_offset, u32 size)
@@ -2309,6 +3071,12 @@ namespace rsx
 		if (address < rsx::constants::local_mem_base)
 		{
 			const auto rsx_context = get_rsx_process_context();
+
+			if (!rsx_context)
+			{
+				return;
+			}
+
 			auto& iomap_tbl = rsx_context->iomap_table;
 
 			// Each bit represents io entry to be unmapped
@@ -2753,7 +3521,7 @@ namespace rsx
 		{
 			if (!isHLE)
 			{
-				sys_rsx_context_attribute(0x55555555, 0xFEC, buffer, 0, 0, 0);
+				sys_rsx_context_attribute(lv2_context_id, 0xFEC, buffer, 0, 0, 0);
 
 				if (lv2_context->unsent_gcm_events)
 				{

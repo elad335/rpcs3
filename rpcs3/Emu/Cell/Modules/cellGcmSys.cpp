@@ -473,7 +473,6 @@ error_code cellGcmInitInternal(ppu_thread& ppu, vm::pptr<CellGcmContextData> con
 	{
 		gcm_cfg.local_size = gcmGetLocalMemorySize(g_ps3_process_info.sdk_ver);
 		gcm_cfg.local_addr = rsx::constants::local_mem_base;
-		vm::falloc(gcm_cfg.local_addr, gcm_cfg.local_size, vm::video);
 	}
 
 	cellGcmSys.warning("*** local memory(addr=0x%x, size=0x%x)", gcm_cfg.local_addr, gcm_cfg.local_size);
@@ -491,11 +490,11 @@ error_code cellGcmInitInternal(ppu_thread& ppu, vm::pptr<CellGcmContextData> con
 	}
 
 	render->isHLE = true;
-	render->local_mem_size = gcm_cfg.local_size;
 
 	vm::var<u32> context_id;
 
 	ensure(sys_rsx_device_map(ppu, vm::var<u64>{}, vm::null, 0x8) == CELL_OK);
+	ensure(sys_rsx_memory_allocate(ppu, vm::var<u32>{}, vm::var<u64>{}, 8, gcm_cfg.local_size, 0x300000, 16, 8) == CELL_OK);
 	ensure(sys_rsx_context_allocate(ppu, context_id, vm::var<u64>{}, vm::var<u64>{}, vm::var<u64>{}, 0, gcmGetSystemFlags(g_ps3_process_info.sdk_ver, is_main_memory)) == CELL_OK);
 	gcm_cfg.lv2_context_id = *context_id;
 
@@ -515,8 +514,9 @@ error_code cellGcmInitInternal(ppu_thread& ppu, vm::pptr<CellGcmContextData> con
 	gcm_cfg.current_config.localAddress =  gcm_cfg.local_addr;
 	gcm_cfg.current_config.memoryFrequency = 650000000;
 	gcm_cfg.current_config.coreFrequency = 500000000;
+	gcm_cfg.context_id = *context_id;
 
-	const u32 rsx_ctxaddr = render->lv2_context->device_addr;
+	const u32 rsx_ctxaddr = render->lv2_rsx_process->device_addr[8];
 	ensure(rsx_ctxaddr);
 
 	g_defaultCommandBufferBegin = ioAddress;

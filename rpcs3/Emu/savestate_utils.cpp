@@ -503,8 +503,7 @@ bool boot_current_game_savestate(bool testing, u32 index)
 			sys_log.success("Booting the most recent savestate \'%s\' using the Reload shortcut.", savestate_path);
 
 			// Make sure we keep the game window opened
-			Emu.SetContinuousMode(true);
-			Emu.GracefulShutdown(false, false, false, true);
+			Emu.Kill(false);
 
 			if (game_boot_result error = Emu.BootGame(savestate_path, "", true); error != game_boot_result::no_errors)
 			{
