@@ -204,7 +204,7 @@ static void set_rsx_dmactl(rsx::thread* render, rsx::context* ctx, u64 get_put)
 void lv2_rsx_context::save(utils::serial& ar) noexcept
 {
 	ar(display_buffers, display_buffers_count, current_display_buffer);
-	ar(dma_address, iomap_table, tiles, zculls, display_buffers, display_buffers_count, current_display_buffer);
+	ar(dma_address, iomap_table, std::span(tiles.data(), 15), std::span(zculls.data(), 8), display_buffers, display_buffers_count, current_display_buffer);
 	ar(enable_second_vhandler);
 	ar(label_addr, main_mem_size, rsx_event_port, driver_info);
 	ar(unsent_gcm_events);
@@ -791,6 +791,7 @@ error_code sys_rsx_context_iounmap(cpu_thread& cpu, u32 context_id, u64 io, u64 
  * @param a5 (IN):
  * @param a6 (IN):
  */
+#pragma optimize("", off)
 error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64 a4, u64 a5, u64 a6)
 {
 	if (auto cpu = get_current_cpu_thread())
