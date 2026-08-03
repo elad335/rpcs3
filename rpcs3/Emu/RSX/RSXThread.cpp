@@ -1086,8 +1086,9 @@ namespace rsx
 
 	void thread::on_task()
 	{
-		g_tls_log_prefix = []
+		g_tls_log_prefix = [] -> std::string
 		{
+			return  "RSX[]";
 			const auto rsx = get_current_renderer();
 			return fmt::format("RSX [0x%07x]", rsx->ctrl ? +rsx->ctrl->get : 0);
 		};
@@ -3265,6 +3266,11 @@ namespace rsx
 			external_interrupt_ack.store(false);
 		}
 		while (external_interrupt_lock && (cpu_flag::ret - state));
+
+		if (!lv2_context)
+		{
+			decide_rsx_context_queue(0, 0);
+		}
 	}
 
 	u32 thread::get_load()
