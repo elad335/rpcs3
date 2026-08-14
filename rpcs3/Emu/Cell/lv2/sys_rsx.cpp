@@ -656,6 +656,7 @@ error_code sys_rsx_context_free(ppu_thread& ppu, u32 context_id)
 	if (render->get_context() == ctx)
 	{
 		render->ctrl = nullptr;
+		render->fifo_ctrl.reset();
 	}
 
 	render->rsx_thread_running = false;
