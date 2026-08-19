@@ -11,6 +11,8 @@
 #include "Emu/localized_string.h"
 #include "Emu/RSX/Core/RSXContext.h"
 
+#define REGS(ctx) (rsx::method_registers)
+
 namespace gl
 {
 	using glsl::shader;

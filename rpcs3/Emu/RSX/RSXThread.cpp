@@ -118,6 +118,7 @@ bool serialize<rsx::rsx_iomap_table>(utils::serial& ar, rsx::rsx_iomap_table& o)
 
 	return true;
 }
+
 namespace rsx
 {
 	u32 get_address(u32 offset, u32 location, u32 size_to_check, std::source_location src_loc)
@@ -1093,7 +1094,6 @@ namespace rsx
 		};
 
 		if (!serialized) REGS(m_ctx)->init();
-
 		rsx::overlays::reset_performance_overlay();
 		rsx::overlays::reset_debug_overlay();
 
@@ -1151,7 +1151,10 @@ namespace rsx
 			cpu_wait({});
 		}
 
-		decide_rsx_context_queue(0, 0);
+		if (!serialized) REGS(0)->init();
+
+		nv4097::set_render_mode(m_ctx, 0, REGS(0)->registers[NV4097_SET_RENDER_ENABLE]);
+		check_zcull_status(false);
 
 		performance_counters.state = FIFO::state::running;
 
@@ -1732,169 +1735,6 @@ namespace rsx
 	void thread::on_framebuffer_options_changed(u32 opt)
 	{
 		m_ctx->core.graph().on_framebuffer_options_changed(opt);
-
-		if (m_graphics_state & rsx::rtt_config_dirty)
-		{
-			// Nothing to do
-			return;
-		}
-
-		auto set_zeta_write_enabled = [&](bool state)
-		{
-			if (state == m_framebuffer_layout.zeta_write_enabled)
-			{
-				return;
-			}
-
-			if (m_graphics_state & rsx::zeta_address_is_cyclic)
-			{
-				m_graphics_state |= rsx::fragment_program_state_dirty;
-			}
-			m_framebuffer_layout.zeta_write_enabled = state;
-		};
-
-		auto evaluate_depth_buffer_state = [&]()
-		{
-			const bool zeta_write_en = (rsx::method_registers.depth_test_enabled() && rsx::method_registers.depth_write_enabled());
-			set_zeta_write_enabled(zeta_write_en);
-		};
-
-		auto evaluate_stencil_buffer_state = [&]()
-		{
-			if (!m_framebuffer_layout.zeta_write_enabled &&
-				rsx::method_registers.stencil_test_enabled() &&
-				is_depth_stencil_format(m_framebuffer_layout.depth_format))
-			{
-				// Check if stencil data is modified
-				auto mask = rsx::method_registers.stencil_mask();
-				bool active_write_op = (rsx::method_registers.stencil_op_zpass() != rsx::stencil_op::keep ||
-					rsx::method_registers.stencil_op_fail() != rsx::stencil_op::keep ||
-					rsx::method_registers.stencil_op_zfail() != rsx::stencil_op::keep);
-
-				if ((!mask || !active_write_op) && rsx::method_registers.two_sided_stencil_test_enabled())
-				{
-					mask |= rsx::method_registers.back_stencil_mask();
-					active_write_op |= (rsx::method_registers.back_stencil_op_zpass() != rsx::stencil_op::keep ||
-						rsx::method_registers.back_stencil_op_fail() != rsx::stencil_op::keep ||
-						rsx::method_registers.back_stencil_op_zfail() != rsx::stencil_op::keep);
-				}
-
-				set_zeta_write_enabled(mask && active_write_op);
-			}
-		};
-
-		auto evaluate_color_buffer_state = [&]() -> bool
-		{
-			const auto mrt_buffers = rsx::utility::get_rtt_indexes(m_framebuffer_layout.target);
-			bool any_found = false;
-
-			for (uint i = 0; i < mrt_buffers.size(); ++i)
-			{
-				if (REGS(m_ctx)->color_write_enabled(i))
-				{
-					const auto real_index = mrt_buffers[i];
-					m_framebuffer_layout.color_write_enabled[real_index] = true;
-					any_found = true;
-				}
-			}
-
-			on_framebuffer_layout_updated();
-			return any_found;
-		};
-
-		auto evaluate_depth_buffer_contested = [&]()
-		{
-			if (m_framebuffer_layout.zeta_address) [[likely]]
-			{
-				// Nothing to do, depth buffer already exists
-				return false;
-			}
-
-			// Check if depth read/write is enabled
-			if (m_framebuffer_layout.zeta_write_enabled ||
-				rsx::method_registers.depth_test_enabled())
-			{
-				return true;
-			}
-
-			// Check if stencil read is enabled
-			if (is_depth_stencil_format(m_framebuffer_layout.depth_format) &&
-				rsx::method_registers.stencil_test_enabled())
-			{
-				return true;
-			}
-
-			return false;
-		};
-
-		switch (opt)
-		{
-		case NV4097_SET_DEPTH_TEST_ENABLE:
-		case NV4097_SET_DEPTH_MASK:
-		case NV4097_SET_DEPTH_FUNC:
-		{
-			evaluate_depth_buffer_state();
-
-			if (m_graphics_state.test(rsx::rtt_config_contested) && evaluate_depth_buffer_contested())
-			{
-				m_graphics_state.set(rsx::rtt_config_dirty);
-			}
-			break;
-		}
-		case NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE:
-		case NV4097_SET_STENCIL_TEST_ENABLE:
-		case NV4097_SET_STENCIL_MASK:
-		case NV4097_SET_STENCIL_OP_ZPASS:
-		case NV4097_SET_STENCIL_OP_FAIL:
-		case NV4097_SET_STENCIL_OP_ZFAIL:
-		case NV4097_SET_BACK_STENCIL_MASK:
-		case NV4097_SET_BACK_STENCIL_OP_ZPASS:
-		case NV4097_SET_BACK_STENCIL_OP_FAIL:
-		case NV4097_SET_BACK_STENCIL_OP_ZFAIL:
-		{
-			// Stencil takes a back seat to depth buffer stuff
-			evaluate_depth_buffer_state();
-
-			if (!m_framebuffer_layout.zeta_write_enabled)
-			{
-				evaluate_stencil_buffer_state();
-			}
-
-			if (m_graphics_state.test(rsx::rtt_config_contested) && evaluate_depth_buffer_contested())
-			{
-				m_graphics_state.set(rsx::rtt_config_dirty);
-			}
-			break;
-		}
-		case NV4097_SET_COLOR_MASK:
-		case NV4097_SET_COLOR_MASK_MRT:
-		{
-			if (!m_graphics_state.test(rsx::rtt_config_contested)) [[likely]]
-			{
-				// Update write masks and continue
-				evaluate_color_buffer_state();
-			}
-			else
-			{
-				bool old_state = false;
-				for (const auto& enabled : m_framebuffer_layout.color_write_enabled)
-				{
-					if (old_state = enabled; old_state) break;
-				}
-
-				const auto new_state = evaluate_color_buffer_state();
-				if (!old_state && new_state)
-				{
-					// Color buffers now in use
-					m_graphics_state.set(rsx::rtt_config_dirty);
-				}
-			}
-			break;
-		}
-		default:
-			rsx_log.fatal("Unhandled framebuffer option changed 0x%x", opt);
-			break;
-		}
 	}
 
 	void thread::on_framebuffer_layout_updated()
@@ -1928,17 +1768,17 @@ namespace rsx
 
 		u16 x1, x2, y1, y2;
 
-		u16 scissor_x = rsx::method_registers.scissor_origin_x();
-		u16 scissor_w = rsx::method_registers.scissor_width();
-		u16 scissor_y = rsx::method_registers.scissor_origin_y();
-		u16 scissor_h = rsx::method_registers.scissor_height();
+		u16 scissor_x = REGS(0)->scissor_origin_x();
+		u16 scissor_w = REGS(0)->scissor_width();
+		u16 scissor_y = REGS(0)->scissor_origin_y();
+		u16 scissor_h = REGS(0)->scissor_height();
 
 		if (clip_viewport)
 		{
-			u16 raster_x = rsx::method_registers.viewport_origin_x();
-			u16 raster_w = rsx::method_registers.viewport_width();
-			u16 raster_y = rsx::method_registers.viewport_origin_y();
-			u16 raster_h = rsx::method_registers.viewport_height();
+			u16 raster_x = REGS(0)->viewport_origin_x();
+			u16 raster_w = REGS(0)->viewport_width();
+			u16 raster_y = REGS(0)->viewport_origin_y();
+			u16 raster_h = REGS(0)->viewport_height();
 
 			// Get the minimum area between these two
 			x1 = std::max(scissor_x, raster_x);
@@ -1958,8 +1798,8 @@ namespace rsx
 
 		if (x2 <= x1 ||
 			y2 <= y1 ||
-			x1 >= rsx::method_registers.window_clip_horizontal() ||
-			y1 >= rsx::method_registers.window_clip_vertical())
+			x1 >= REGS(0)->window_clip_horizontal() ||
+			y1 >= REGS(0)->window_clip_vertical())
 		{
 			m_graphics_state |= rsx::pipeline_state::scissor_setup_invalid;
 			m_graphics_state.clear(rsx::rtt_config_valid);
@@ -2042,7 +1882,7 @@ namespace rsx
 		// Request for update of fragment constants if the program block is invalidated
 		m_graphics_state |= rsx::pipeline_state::fragment_constants_dirty;
 
-		const auto [program_offset, program_location] = method_registers.shader_program_address();
+		const auto [program_offset, program_location] = REGS(0)->shader_program_address();
 		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
 
 		auto data_ptr = vm::base(rsx::get_address(program_offset, program_location));
@@ -2091,13 +1931,13 @@ namespace rsx
 		// Reload transform constants unconditionally for now
 		m_graphics_state |= rsx::pipeline_state::transform_constants_dirty;
 
-		const u32 transform_program_start = rsx::method_registers.transform_program_start();
+		const u32 transform_program_start = REGS(0)->transform_program_start();
 		current_vertex_program.data.reserve(512 * 4);
 		current_vertex_program.jump_table.clear();
 
 		current_vp_metadata = program_hash_util::vertex_program_utils::analyse_vertex_program
 		(
-			method_registers.transform_program.data(),  // Input raw block
+			REGS(0)->transform_program.data(), // Input raw block
 			transform_program_start,                    // Address of entry point
 			current_vertex_program                      // [out] Program object
 		);
@@ -2144,7 +1984,7 @@ namespace rsx
 		if (m_graphics_state.test(rsx::pipeline_state::xform_instancing_state_dirty))
 		{
 			current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
-			if (rsx::method_registers.current_draw_clause.is_trivial_instanced_draw)
+			if (REGS(0)->current_draw_clause.is_trivial_instanced_draw)
 			{
 				current_vertex_program.ctrl |= RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
 			}
@@ -2161,7 +2001,7 @@ namespace rsx
 		}
 
 		ensure(!m_graphics_state.test(rsx::pipeline_state::vertex_program_ucode_dirty));
-		current_vertex_program.output_mask = rsx::method_registers.vertex_attrib_output_mask();
+		current_vertex_program.output_mask = REGS(0)->vertex_attrib_output_mask();
 
 		current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_FLAT_SHADING;
 		if (REGS(0)->shade_mode() == rsx::shading_mode::flat &&
@@ -2174,7 +2014,7 @@ namespace rsx
 		{
 			if (!(textures_ref & 1)) continue;
 
-			const auto &tex = rsx::method_registers.vertex_textures[i];
+			const auto &tex = REGS(0)->vertex_textures[i];
 			if (tex.enabled() && (current_vp_metadata.referenced_textures_mask & (1 << i)))
 			{
 				current_vp_texture_state.clear(i);
@@ -2503,7 +2343,6 @@ namespace rsx
 		nv4097::set_render_mode(m_ctx, 0, REGS(m_ctx)->registers[NV4097_SET_RENDER_ENABLE]);
 		m_ctx->graphics_state |= pipeline_state::all_dirty;
 		m_ctx->draw_state.pending.set(draw_state_t::group::all);
-	}
 
 	void thread::init_context(context* ctx, u32 ctrlAddress)
 	{

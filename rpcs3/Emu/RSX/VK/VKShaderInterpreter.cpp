@@ -16,6 +16,8 @@
 #include <thread>
 #include <unordered_set>
 
+#define REGS(ctx) (rsx::method_registers)
+
 namespace vk
 {
 	using enum program_common::interpreter::compiler_option;

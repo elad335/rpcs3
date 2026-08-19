@@ -22,6 +22,8 @@
 
 #include <span>
 
+#define REGS(ctx) (rsx::method_registers)
+
 enum GCMEnumTypes
 {
 	CELL_GCM_ENUM,

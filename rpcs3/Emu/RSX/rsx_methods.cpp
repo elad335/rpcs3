@@ -10,6 +10,8 @@
 #include "Emu/RSX/NV47/HW/nv47_sync.hpp"
 #include "Emu/RSX/NV47/HW/context_accessors.define.h" // TODO: Context objects belong in FW not HW
 
+#define REGS(ctx) (rsx::method_registers)
+
 namespace rsx
 {
 	std::array<rsx_method_t, 0x10000 / 4> methods{};

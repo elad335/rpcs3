@@ -6,6 +6,8 @@
 
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
 
+#define REGS(ctx) (rsx::method_registers)
+
 namespace gl
 {
 	extern GLenum tex_min_filter(rsx::texture_minify_filter min_filter);

@@ -27,6 +27,8 @@ extern "C"
 
 #include "util/sysinfo.hpp"
 
+#define REGS(ctx) (rsx::method_registers)
+
 namespace rsx
 {
 	atomic_t<u64> g_rsx_shared_tag{ 0 };

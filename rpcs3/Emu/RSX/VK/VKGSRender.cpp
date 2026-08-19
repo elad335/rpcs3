@@ -28,6 +28,8 @@
 #include "util/asm.hpp"
 #include <vulkan/vulkan_core.h>
 
+#define REGS(ctx) (rsx::method_registers)
+
 namespace vk
 {
 	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);

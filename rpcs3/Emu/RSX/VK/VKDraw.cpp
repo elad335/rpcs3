@@ -754,8 +754,7 @@ bool VKGSRender::bind_texture_env()
 			break;
 		}
 
-		if (!REGS(m_ctx)->vertex_textures[i].enabled())
-		{
+		if (!REGS(m_ctx)->vertex_textures[i].enabled())		{
 			const auto view_type = vk::get_view_type(m_ctx->program.vertex_program.get_texture_dimension(i));
 			m_program->bind_uniform({ *vk::null_image_view(*m_current_command_buffer, view_type), vk::null_sampler() },
 				vk::glsl::binding_set_index_vertex,
@@ -1216,8 +1215,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		{
 			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, draw_call.pass_count(), 0, 0, first_instance);
 		}
-		else if (REGS(m_ctx)->current_draw_clause.is_single_draw())
-		{
+		else if (REGS(m_ctx)->current_draw_clause.is_single_draw())		{
 			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, 1, 0, 0, first_instance);
 		}
 		else if (m_device->get_multidraw_support())

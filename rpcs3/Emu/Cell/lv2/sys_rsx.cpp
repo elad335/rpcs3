@@ -208,6 +208,7 @@ void lv2_rsx_context::save(utils::serial& ar) noexcept
 	ar(enable_second_vhandler);
 	ar(label_addr, main_mem_size, rsx_event_port, driver_info);
 	ar(unsent_gcm_events);
+	ar(*method_regs, method_regs->current_draw_clause);
 }
 
 bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3)
