@@ -2740,7 +2740,7 @@ namespace rsx
 
 		const auto flags = +state;
 
-		if (is_paused(flags) && flags & cpu_flag::wait)
+		if (is_paused(flags) && flags & cpu_flag::wait && false) 
 		{
 			fmt::append(ret, "\nFragment Program Hash: %X.fp", m_ctx->program.fragment_program.get_data() ? program_hash_util::fragment_program_utils::get_fragment_program_ucode_hash(m_ctx->program.fragment_program) : 0);
 			fmt::append(ret, "\nVertex Program Hash: %X.vp", m_ctx->program.vertex_program.data.empty() ? 0 : program_hash_util::vertex_program_utils::get_vertex_program_ucode_hash(m_ctx->program.vertex_program));
